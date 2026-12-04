@@ -1680,3 +1680,7 @@ h1, .week-date, .tl-title, .simple-meal { text-rendering:geometricPrecision; }
 /* "Not rated yet" is implied by empty stars; dropping it keeps price and stars on one line. */
 .meal-foot .rating-avg > .hint { display:none; }
 .meal-foot .rating-avg:has(> .hint) { display:none; }
+
+.aisle-toggle { display:flex; align-items:center; gap:8px; margin:0 0 8px 2px; font-size:.82rem; color:var(--muted); }
+.aisle-chip { background:color-mix(in srgb, var(--muted) 16%, transparent); color:var(--muted); text-transform:none; letter-spacing:0; }
+#awakeVideo { position:fixed; left:0; bottom:0; width:2px; height:2px; opacity:.02; pointer-events:none; z-index:-1; }

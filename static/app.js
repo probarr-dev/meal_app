@@ -22,10 +22,11 @@ const MEAL_TYPES = [
   ["pudding", "Pudding", "Puddings"], ["kids_lunch", "Lunch", "Lunches"],
   ["takeaway", "Takeaway", "Takeaways"],
 ];
+const POINTS_ON = false; // points + rewards switched off 2026-11-04; matches POINTS_ENABLED in server.py
 const TAB_KEYS = [
   ["plan", "Plan"], ["shopping", "Shopping"], ["extras", "Extras"], ["meals", "Meals"],
   ["vote", "Vote"], ["rewards", "Rewards"], ["pricing", "Prices"], ["compare", "Compare"], ["history", "History"], ["settings", "Settings"],
-];
+].filter(([k]) => POINTS_ON || k !== "rewards");
 // null/unset allowed_tabs = everyone, unchanged from before this feature
 // existed. Admins always keep Settings regardless of what's configured —
 // otherwise an admin could lock themselves out of the one place that fixes it.
@@ -277,12 +278,64 @@ function wirePasswordForm(onDone) {
 
 const api = {
   get: (p) => req(p),
-  post: (p, b) => req(p, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(b),
-  }),
+  post: (p, b) => {
+    if (LOGGED_POSTS.test(p)) ulog("api", { p, b });
+    return req(p, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(b),
+    });
+  },
 };
+
+/* ---------------------------------------------------------------- usage log */
+// Like the Gym app's: screens, taps, and the order things get ticked and added, to find friction (and, later,
+// to order the shopping list the way it's actually walked). Buffered on the phone so offline ticks keep their
+// real time. Never records what's typed into a box, only the requests listed here.
+const LOGGED_POSTS = /^\/api\/(extra(-request)?(\/(set|set-qty|delete))?|week\/shopping-phase|store\/aisles\/reorder)$/;
+const SID = Math.random().toString(36).slice(2, 8);
+let logBuf = lsGet("mealplan-uselog") || [], logFlushing = false;
+function ulog(type, d) {
+  try {
+    logBuf.push({ t: Date.now(), sid: SID, type, d });
+    if (logBuf.length > 3000) logBuf = logBuf.slice(-2000);
+    lsSet("mealplan-uselog", logBuf);
+    if (logBuf.length >= 100) flushLog();
+  } catch { /* logging must never break the app */ }
+}
+async function flushLog() {
+  if (logFlushing || !logBuf.length || !S.meId) return;
+  logFlushing = true;
+  const batch = logBuf.slice(0, 200);
+  try {
+    const res = await fetch("/api/log", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ events: batch }), keepalive: batch.length < 60 });
+    if (res.ok || res.status === 400) { logBuf = logBuf.slice(batch.length); lsSet("mealplan-uselog", logBuf); }
+  } catch { /* offline: try again later */ }
+  logFlushing = false;
+}
+setInterval(flushLog, 20000);
+window.addEventListener("hashchange", () => ulog("page", { h: location.hash }));
+document.addEventListener("visibilitychange", () => {
+  ulog("vis", { s: document.visibilityState, h: location.hash });
+  if (document.visibilityState === "hidden") flushLog();
+});
+document.addEventListener("click", (e) => {
+  const el = e.target.closest && e.target.closest("button, a, summary");
+  if (el) ulog("tap", { h: location.hash, id: el.id || undefined, x: (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 40) });
+}, true);
+// Capture phase, so the row is read where it was before the tick moves it.
+document.addEventListener("change", (e) => {
+  const box = e.target, row = box.closest && box.closest(".shop-row");
+  if (!row) return;
+  const rows = [...document.querySelectorAll(".aisle-items .shop-row")];
+  const head = row.closest(".aisle") && row.closest(".aisle").querySelector("h3");
+  const name = row.querySelector(".shop-name") || row.querySelector(".shop-item");
+  ulog("tick", { phase: box.classList.contains("pantryCb") ? "cupboard" : "trolley", on: box.checked ? 1 : 0,
+    item: box.dataset.item, name: name && name.textContent.trim().slice(0, 60),
+    aisle: row.dataset.aisle || (head && head.textContent.trim()), i: rows.indexOf(row), n: rows.length,
+    week: S.weekId, store: S.storeId });
+}, true);
 
 // A non-blocking notice. alert() would be wrong here: you're stood in a shop
 // with one hand on the trolley, and a modal you have to dismiss to carry on
@@ -594,6 +647,7 @@ const missingIngredientsAlertHTML = (tally) => {
 // this kid", and it means no server changes and no risk of a stale balance
 // leaking to someone else's device.
 async function celebrateNewPoints(personId) {
+  if (!POINTS_ON) return;
   let balance;
   try {
     balance = ((await api.get("/api/rewards")).balances || {})[personId] || 0;
@@ -733,7 +787,7 @@ function route() {
   const view = {
     plan: viewPlan, meals: viewMeals,
     vote: viewVote, shopping: viewShopping, extras: viewRegulars, pricing: viewPricing, compare: viewCompare,
-    rewards: viewRewards, history: viewHistory, settings: viewSettings,
+    ...(POINTS_ON ? { rewards: viewRewards } : {}), history: viewHistory, settings: viewSettings,
   }[tab] || viewPlan;
   updateVoteFab(tab);
   return Promise.resolve()
@@ -1807,6 +1861,8 @@ async function viewRegulars() {
   if (!parent) requests.filter((r) => r.person_id === S.meId)
     .forEach((r) => { myAsk[r.item.toLowerCase()] = r.amount | 0; });
 
+  let showAisle = false;
+  try { showAisle = localStorage.getItem("extrasShowAisle") === "1"; } catch {}
   document.getElementById("view").innerHTML = `
     <header class="block-head">
       <h1>Extras</h1>
@@ -1839,6 +1895,7 @@ async function viewRegulars() {
       </section>` : "";
     })()}
 
+    <label class="field-check aisle-toggle no-print"><input id="showAisle" type="checkbox" ${showAisle ? "checked" : ""}> <span>Show aisle</span></label>
     <div class="card">
       ${extras.map((e) => {
         const asked = myAsk[e.item.toLowerCase()] || 0;
@@ -1851,7 +1908,7 @@ async function viewRegulars() {
             <span class="extra-qty-val">${qty || "0"}</span>
             <button class="stepBtn stepPlus" data-id="${e.id}" data-qty="${qty + 1}" title="One more">+</button>
           </div>
-          <span class="shop-item">${esc(e.item)}${e.recurring ? ` <span class="tag tag-protein">weekly</span>` : ""}${parent && e.adults_only ? ` <span class="tag" title="Hidden from kids on their Extras list">grown-ups only</span>` : ""}</span>
+          <span class="shop-item">${esc(e.item)}${showAisle && e.aisle ? ` <span class="tag aisle-chip">${esc(e.aisle)}</span>` : ""}${e.recurring ? ` <span class="tag tag-protein">weekly</span>` : ""}${parent && e.adults_only ? ` <span class="tag" title="Hidden from kids on their Extras list">grown-ups only</span>` : ""}</span>
           ${parent ? `<span class="extra-actions">
             <button class="editExtra ghost" data-id="${e.id}" aria-label="Edit name, amount, aisle" title="Edit">✏️</button>
 
@@ -1868,6 +1925,10 @@ async function viewRegulars() {
   // reflows the page. Rather than hand-patching the DOM (and risking it drift
   // out of step with the server), put the button you just pressed back exactly
   // where your finger left it. Works no matter what changed above it.
+  document.getElementById("showAisle").onchange = (ev) => {
+    try { localStorage.setItem("extrasShowAisle", ev.target.checked ? "1" : "0"); } catch {}
+    viewRegulars();
+  };
   document.getElementById("extrasInfo").onclick = () => openModal("Adding to your next shop",
     `<p>Anything you add here goes on the shop for <strong>${esc(fmtWeekRange(S.weeks.find((w) => w.id === weekId)?.start_date || ""))}</strong>, the next one that hasn't been done yet.</p>
      <p class="hint">Once that shop is finished, new items move on to the one after.</p>`);
@@ -2575,12 +2636,12 @@ function wireFinalizePanel(voteWeekId) {
     // Rewards. Diffing balances immediately before/after and folding the
     // result into this same toast makes the reward visible right when it's
     // actually earned, for the person doing the action that earns it.
-    const before = (await api.get("/api/rewards")).balances;
+    const before = POINTS_ON ? (await api.get("/api/rewards")).balances : {};
     const res = await api.post("/api/week/finalize", {
       week_id: voteWeekId, actor_id: S.meId, meal_ids, meals_target,
     });
     if (res.error) return toast(res.error, "bad");
-    const after = (await api.get("/api/rewards")).balances;
+    const after = POINTS_ON ? (await api.get("/api/rewards")).balances : {};
     const earners = S.people
       .filter((p) => p.role !== "parent")
       .map((p) => ({ name: p.name, delta: (after[p.id] || 0) - (before[p.id] || 0) }))
@@ -3111,9 +3172,9 @@ async function viewRewards() {
       return mine.length ? `
     <h2 class="sec-title">Points history</h2>
     <div class="card pad"><table class="redeemed-table">
-      <tr><th>Week</th>${parent ? "<th>Who</th>" : ""}<th>What</th><th>Points</th></tr>
+      <tr><th>Added</th>${parent ? "<th>Who</th>" : ""}<th>What</th><th>Points</th></tr>
       ${mine.map((h) => `<tr><td>${esc(new Date(h.when_date + "T00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }))}</td>
-        ${parent ? `<td>${esc(h.person_name)}</td>` : ""}<td>${esc(h.reason)}</td>
+        ${parent ? `<td>${esc(h.person_name)}</td>` : ""}<td>${esc(h.reason)}${h.week_start ? `<br><span class="hint">for the week of ${esc(new Date(h.week_start + "T00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }))}</span>` : ""}</td>
         <td style="color:${h.delta > 0 ? "var(--good)" : "var(--bad)"};font-weight:700">${h.delta > 0 ? "+" : "−"}${Math.abs(h.delta)}</td></tr>`).join("")}
     </table></div>` : ""; })()}
 
@@ -4194,3 +4255,43 @@ async function renderPushCard(p) {
     toast(r.devices ? "Sent — should arrive in a few seconds" : "No devices on for you yet");
   };
 }
+
+/* ---------------------------------------------------------------- keeping the screen on */
+// Same approach as the Gym app. The Wake Lock API is the right tool but flaky in iOS home-screen apps: it can be
+// refused, or released behind our back. So we re-ask whenever it's gone (on resume, on release, and on a tap), and
+// fall back to a tiny silent looping video (the "NoSleep" trick) if the request fails. Applies whenever the app is
+// on screen; the phone sleeps as normal once you leave it.
+const NOSLEEP_MP4 = "data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAANKbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAB9AAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAnV0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAB9AAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAABAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAfQAAAAAAABAAAAAAHtbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAAUABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABmG1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAVhzdGJsAAAAuHN0c2QAAAAAAAAAAQAAAKhhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAQABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDEgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAALmF2Y0MBQsAe/+EAF2dCwB7ZBCbARAAAAwAEAAADACg8WLkgAQAEaMuMsgAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAAAAAAABdwAAAL1AAAABhzdHRzAAAAAAAAAAEAAAAKAAAIAAAAABRzdHNzAAAAAAAAAAEAAAABAAAAHHN0c2MAAAAAAAAAAQAAAAEAAAAKAAAAAQAAADxzdHN6AAAAAAAAAAAAAAAKAAACmwAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAAAoAAAAKAAAACgAAABRzdGNvAAAAAAAAAAEAAAN6AAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS43LjEwMwAAAAhmcmVlAAAC/W1kYXQAAAJ9BgX//3ncRem95tlIt5Ys2CDZI+7veDI2NCAtIGNvcmUgMTY0IHIzMTA4IDMxZTE5ZjkgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQgMjAwMy0yMDIzIC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MCByZWY9MyBkZWJsb2NrPTE6MDowIGFuYWx5c2U9MHgxOjB4MTExIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVmPTEgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0wIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNraXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MiBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTAgd2VpZ2h0cD0wIGtleWludD0yNTAga2V5aW50X21pbj01IHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9YWJyIG1idHJlZT0xIGJpdHJhdGU9NiByYXRldG9sPTEuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAABZliIQI8mKAAJVcnJyddddddddddddeAAAABkGaOBPhGAAAAAZBmlQH+EYAAAAGQZpgE/CMAAAABkGagBbwjAAAAAZBmqAZ8IwAAAAGQZrAGvCMAAAABkGa4BrwjAAAAAZBmwAa8IwAAAAGQZsgGvCM";
+let wake = null, wakeBusy = false;
+async function requestWake() {
+  if (document.visibilityState !== "visible" || (wake && !wake.released) || wakeBusy) return;
+  if (!("wakeLock" in navigator)) return startAwakeVideo();
+  wakeBusy = true;
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    wake = lock;
+    stopAwakeVideo();
+    lock.addEventListener("release", () => {
+      if (wake === lock) wake = null;
+      if (document.visibilityState === "visible") setTimeout(requestWake, 400);
+    });
+  } catch (e) {
+    startAwakeVideo();
+  } finally {
+    wakeBusy = false;
+  }
+}
+function startAwakeVideo() {
+  let v = document.getElementById("awakeVideo");
+  if (!v) {
+    v = document.createElement("video");
+    v.id = "awakeVideo"; v.muted = true; v.loop = true; v.setAttribute("playsinline", ""); v.setAttribute("muted", "");
+    v.setAttribute("aria-hidden", "true"); v.src = NOSLEEP_MP4;
+    document.body.appendChild(v);
+  }
+  if (v.paused) v.play().catch(() => { /* needs a tap first; the next one retries */ });
+}
+function stopAwakeVideo() { const v = document.getElementById("awakeVideo"); if (v) { v.pause(); v.remove(); } }
+document.addEventListener("pointerdown", requestWake, true);
+document.addEventListener("visibilitychange", requestWake);
+requestWake();

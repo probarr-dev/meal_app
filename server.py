@@ -209,6 +209,12 @@ def migrate(conn):
                             VALUES (?,'Sliced bread',2,'unit','Bakery'), (?,'Butter',1,'pack','Dairy & Chilled')""",
                          (basket["id"], basket["id"]))
 
+    # How the app gets used (screens, taps, the order things are ticked and added), kept
+    # 180 days to find friction. Read with sqlite3; never sent back to the browser.
+    conn.execute("""CREATE TABLE IF NOT EXISTS usage_log (
+        id INTEGER PRIMARY KEY, person_id INTEGER NOT NULL REFERENCES person(id) ON DELETE CASCADE,
+        t INTEGER NOT NULL, sid TEXT, type TEXT NOT NULL, data TEXT)""")
+
     conn.execute("""CREATE TABLE IF NOT EXISTS aisle_order (
         name TEXT PRIMARY KEY, pos INTEGER NOT NULL)""")
     if not conn.execute("SELECT 1 FROM aisle_order LIMIT 1").fetchone():
@@ -1401,9 +1407,16 @@ def points_mode(conn):
     return r["value"] if r and r["value"] in ("all", "chosen") else "all"
 
 
+# Points and rewards were switched off 2026-11-04 (owner's call). Tables and history stay;
+# set True to bring the whole thing back (the client has a matching POINTS_ON).
+POINTS_ENABLED = False
+
+
 def sync_healthy_points(conn):
     """Healthy-vote points: add any that are due under the current healthy tags and points rule.
     Switching the rule or tagging more meals healthy back-fills; nothing already earned is removed."""
+    if not POINTS_ENABLED:
+        return
     healthy = {t.strip() for t in ((conn.execute(
         "SELECT value FROM config WHERE key='healthy_tags'").fetchone() or {"value": ""})["value"] or "").split(",")
         if t.strip()}
@@ -1718,7 +1731,7 @@ def notify_extra_ask(conn, person_id, item, request_id):
                     extra={"tag": f"extra_request-{request_id}", "requestId": request_id})
 
 
-READ_ONLY_POSTS = {"/api/receipt/summary", "/api/receipt/parse", "/api/receipt/photo", "/api/compare/list", "/api/week/ensure"}
+READ_ONLY_POSTS = {"/api/log", "/api/receipt/summary", "/api/receipt/parse", "/api/receipt/photo", "/api/compare/list", "/api/week/ensure"}
 
 # Never sent to the browser or put in an export.
 SECRET_PERSON_FIELDS = ("pw_hash", "failed_logins", "locked_until", "pin_hash", "pin_default", "link_token")
@@ -1778,7 +1791,7 @@ class Handler(SimpleHTTPRequestHandler):
                 pending = conn.execute(
                     "SELECT COUNT(*) c FROM extra_request WHERE status='pending'").fetchone()["c"]
                 rewards = conn.execute(
-                    "SELECT COUNT(*) c FROM redemption WHERE status='pending'").fetchone()["c"]
+                    "SELECT COUNT(*) c FROM redemption WHERE status='pending'").fetchone()["c"] if POINTS_ENABLED else 0
             return self.send_json({"v": DATA_VERSION, "pending": pending, "pendingRewards": rewards, "build": BUILD_ID})
         q = urllib.parse.parse_qs(u.query)
         # Who you are comes from your sign-in, never from the request. Children
@@ -2412,10 +2425,10 @@ class Handler(SimpleHTTPRequestHandler):
             person = q.get("person", [""])[0]
             history = rows(conn.execute("""
                 SELECT l.person_id, p.name AS person_name, l.delta, l.reason,
-                       COALESCE(w.start_date, date(l.created_at)) AS when_date
+                       date(l.created_at) AS when_date, w.start_date AS week_start
                 FROM points_ledger l JOIN person p ON p.id=l.person_id
                 LEFT JOIN week w ON w.id=l.week_id
-                ORDER BY when_date DESC, l.id DESC"""))
+                ORDER BY l.created_at DESC, l.id DESC"""))
             balances = {r["person_id"]: r["bal"] for r in rows(conn.execute(
                 "SELECT person_id, SUM(delta) bal FROM points_ledger GROUP BY person_id"))}
             earned = {r["person_id"]: r["e"] for r in rows(conn.execute(
@@ -2513,6 +2526,15 @@ class Handler(SimpleHTTPRequestHandler):
         return self.send_json({"error": "not found"}, 404)
 
     def api_post(self, conn, path, b):
+        if path == "/api/log":
+            now = int(time.time() * 1000)
+            conn.executemany("INSERT INTO usage_log(person_id,t,sid,type,data) VALUES (?,?,?,?,?)", [
+                (self.me["id"], int(e.get("t") or now), str(e.get("sid") or "")[:12], str(e.get("type") or "")[:20],
+                 json.dumps(e.get("d"))[:600]) for e in list(b.get("events") or [])[:300] if isinstance(e, dict)])
+            conn.execute("DELETE FROM usage_log WHERE t < ?", (now - 180 * 86400 * 1000,))
+            conn.commit()
+            return self.send_json({"ok": True})
+
         if path in ("/api/extra", "/api/extra/set-qty", "/api/extra-request", "/api/extra-request/set") and b.get("week_id"):
             wk = conn.execute("SELECT shop_closed FROM week WHERE id=?", (b["week_id"],)).fetchone()
             if wk and wk["shop_closed"]:
@@ -3795,7 +3817,7 @@ class Handler(SimpleHTTPRequestHandler):
                     {"error": "That's the only admin — promote someone else first."}, 400)
             points = conn.execute("SELECT COALESCE(SUM(delta),0) b FROM points_ledger WHERE person_id=?",
                                   (b["id"],)).fetchone()["b"]
-            if points and not b.get("confirm_points"):
+            if POINTS_ENABLED and points and not b.get("confirm_points"):
                 return self.send_json(
                     {"error": f"They still have {points} reward points banked. "
                               "Deleting them wipes those permanently — confirm to go ahead.",

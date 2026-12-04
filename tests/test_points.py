@@ -4,6 +4,7 @@ import os, sys, tempfile, unittest
 os.environ["MEALPLAN_DB"] = os.path.join(tempfile.mkdtemp(), "t.db")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server  # noqa: E402
+server.POINTS_ENABLED = True  # the feature is off in production; the logic is still tested
 
 
 class Points(unittest.TestCase):
